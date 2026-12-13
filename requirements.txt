@@ -1,3 +1,7 @@
 pandas
 numpy
+scipy
+UTide==0.3.1
 streamlit
+tzdata
+altair

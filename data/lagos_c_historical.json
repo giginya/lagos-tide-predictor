@@ -1,0 +1,60 @@
+{
+  "station_id": "UHSLC-233c",
+  "latitude_deg": 6.4233,
+  "datum": "Historical Lagos-C archive tide staff zero",
+  "mean_level_m": 1.8062276466050302,
+  "phase_convention": "UTide-0.3.1 exact Greenwich phase lag",
+  "provenance": "OLS fitted to UHSLC Lagos-C 233c hourly GMT observations, 1993\u20131994 UTC",
+  "constituents": [
+    {
+      "name": "M2",
+      "amplitude_m": 0.4051657807963396,
+      "greenwich_lag_deg": 109.58168547240273
+    },
+    {
+      "name": "S2",
+      "amplitude_m": 0.13774138748371434,
+      "greenwich_lag_deg": 139.3887940132594
+    },
+    {
+      "name": "K1",
+      "amplitude_m": 0.10688678863827407,
+      "greenwich_lag_deg": 357.4107632044665
+    },
+    {
+      "name": "N2",
+      "amplitude_m": 0.08959943258256287,
+      "greenwich_lag_deg": 105.55370962170063
+    },
+    {
+      "name": "K2",
+      "amplitude_m": 0.036539458208404686,
+      "greenwich_lag_deg": 133.3018752763819
+    },
+    {
+      "name": "P1",
+      "amplitude_m": 0.030280438871936998,
+      "greenwich_lag_deg": 350.00714382002616
+    },
+    {
+      "name": "O1",
+      "amplitude_m": 0.023356291417319673,
+      "greenwich_lag_deg": 338.4537570989006
+    },
+    {
+      "name": "M4",
+      "amplitude_m": 0.0192316685283799,
+      "greenwich_lag_deg": 346.0132835767616
+    },
+    {
+      "name": "MS4",
+      "amplitude_m": 0.00974123722169783,
+      "greenwich_lag_deg": 38.85223873680288
+    },
+    {
+      "name": "Q1",
+      "amplitude_m": 0.004026511764169431,
+      "greenwich_lag_deg": 96.97484093205648
+    }
+  ]
+}
