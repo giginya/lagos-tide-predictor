@@ -1,243 +1,137 @@
+"""UTC / exact UTide Greenwich scalar tidal reference for research."""
+from dataclasses import dataclass
+import json
+from numbers import Integral
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-import math
-from datetime import datetime
+from utide._ut_constants import constit_index_dict
+from utide.harmonics import FUV
+
+CONVENTION = "UTide-0.3.1 exact Greenwich phase lag"
+NO_NODAL = (False, True, False, False)
+EXACT = (False, False, False, False)
+
+
+@dataclass(frozen=True)
+class Constituent:
+    name: str
+    amplitude_m: float
+    greenwich_lag_deg: float
+
+
+@dataclass(frozen=True)
+class Station:
+    station_id: str
+    latitude_deg: float
+    datum: str
+    mean_level_m: float
+    phase_convention: str
+    provenance: str
+    constituents: tuple[Constituent, ...]
+
+    def __post_init__(self):
+        if not all(isinstance(label, str) and label.strip()
+                   for label in (self.station_id, self.datum, self.provenance)):
+            raise ValueError("Station ID, height reference and constants provenance are required")
+        if self.phase_convention != CONVENTION:
+            raise ValueError(f"Required phase convention: {CONVENTION}")
+        if not 5 <= abs(self.latitude_deg) <= 90:
+            raise ValueError("Latitude must be in ±[5°, 90°] for this reference")
+        if not np.isfinite(self.mean_level_m):
+            raise ValueError("Mean level must be finite")
+        names = [c.name for c in self.constituents]
+        if not names or len(names) != len(set(names)):
+            raise ValueError("Supply at least one constituent and no duplicate names")
+        for c in self.constituents:
+            if c.name not in constit_index_dict:
+                raise ValueError(f"Unsupported constituent: {c.name}")
+            if not np.isfinite(c.amplitude_m) or c.amplitude_m < 0:
+                raise ValueError(f"Invalid amplitude for {c.name}")
+            if not 0 <= c.greenwich_lag_deg < 360:
+                raise ValueError(f"Phase for {c.name} must be in [0, 360) degrees")
+
+
+def as_utc(value):
+    """Parse a timestamp and require an explicit offset at the engine boundary."""
+    try:
+        instant = pd.Timestamp(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Expected a valid timestamp with a UTC offset") from exc
+    if pd.isna(instant) or not instant.tzinfo or instant.utcoffset() is None:
+        raise ValueError("Each timestamp must include a UTC offset")
+    return instant.tz_convert("UTC")
+
+
+def utc_days(times):
+    """Proleptic Gregorian days, with 1970-01-01T00Z represented by 719163."""
+    if isinstance(times, pd.DatetimeIndex):
+        if times.tz is None or times.hasnans:
+            raise ValueError("Each timestamp must include a UTC offset")
+        if times.empty:
+            raise ValueError("Supply at least one timestamp")
+        epoch = pd.Timestamp("1970-01-01", tz="UTC")
+        return 719163.0 + np.asarray((times - epoch) / pd.Timedelta(days=1))
+
+    seconds = [as_utc(value).timestamp() for value in times]
+    if not seconds:
+        raise ValueError("Supply at least one timestamp")
+    return 719163.0 + np.asarray(seconds) / 86400.0
+
+
+def astronomy(times, names, latitude_deg, *, nodal=True):
+    """UTide exact F, U (degrees), V (degrees), in the requested order."""
+    if not 5 <= abs(latitude_deg) <= 90:
+        raise ValueError("Latitude must be in ±[5°, 90°] for this reference")
+    d = utc_days(times)
+    try:
+        indices = [constit_index_dict[name] for name in names]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported constituent: {exc.args[0]}") from exc
+    f, u, v = FUV(d, d[0], indices, latitude_deg, EXACT if nodal else NO_NODAL)
+    return f, u * 360, v * 360
+
+
+def predict(times, station):
+    """Return metres above station.datum, in input order."""
+    f, u, v = astronomy(times, [c.name for c in station.constituents], station.latitude_deg)
+    amplitude = [c.amplitude_m for c in station.constituents]
+    lag = [c.greenwich_lag_deg for c in station.constituents]
+    return station.mean_level_m + (f * np.cos(np.deg2rad(v + u - lag))) @ amplitude
+
+
+def load_station(path):
+    spec = json.loads(Path(path).read_text(encoding="utf-8"))
+    spec["constituents"] = tuple(Constituent(**c) for c in spec["constituents"])
+    return Station(**spec)
+
+
+HISTORICAL_STATION_PATH = Path(__file__).parent / "data" / "lagos_c_historical.json"
 
 
 class LagosTideEngine:
+    """Generate UTC tide heights using a documented Greenwich-lag station fit."""
 
-    """
-    Hydrographic tide prediction engine for Lagos Harbour.
+    def __init__(self, station=None):
+        self.station = station if station is not None else load_station(HISTORICAL_STATION_PATH)
 
-    Governing equation:
-
-    h(t) = Z0 + Σ f_i H_i cos(ω_i t + V_i + u_i − g_i)
-
-    Where:
-        Z0 = Mean sea level
-        H  = Constituent amplitude
-        ω  = Angular speed
-        g  = Phase lag
-        V  = Equilibrium astronomical argument
-        u  = Nodal phase correction
-        f  = Nodal amplitude factor
-
-    Updated using revised harmonic constituent solutions.
-    Category D constituents intentionally excluded.
-    """
-
-    def __init__(self):
-
-        self.Z0 = 0.961
-        self.epoch = datetime(2000, 1, 1)
-
-        # ------------------------------------------------------------------
-        # Updated harmonic constituents
-        # Category D constituents excluded
-        # ------------------------------------------------------------------
-
-        self.constituents = {
-
-            # Principal semidiurnal
-            "M2":   {"amp": 0.323358, "phase": 148.461247, "speed": 28.9841042},
-            "S2":   {"amp": 0.125703, "phase": 168.496632, "speed": 30.0000000},
-            "N2":   {"amp": 0.071262, "phase": 144.282795, "speed": 28.4397295},
-            "K2":   {"amp": 0.040561, "phase": 176.083351, "speed": 30.0821373},
-            "2N2":  {"amp": 0.027257, "phase": 177.772658, "speed": 27.8953548},
-            "MU2":  {"amp": 0.024386, "phase": 162.623000, "speed": 27.9682084},
-            "L2":   {"amp": 0.022185, "phase": 176.534567, "speed": 29.5284789},
-            "NU2":  {"amp": 0.019882, "phase": 158.210002, "speed": 28.5125831},
-            "EPS2": {"amp": 0.017378, "phase": 191.917911, "speed": 29.4556253},
-            "OQ2":  {"amp": 0.016957, "phase": 203.333985, "speed": 30.0410667},
-            "LDA2": {"amp": 0.013372, "phase": 168.044673, "speed": 29.4556253},
-            "ETA2": {"amp": 0.011710, "phase": 195.795480, "speed": 30.6265120},
-
-            # Principal diurnal
-            "K1":   {"amp": 0.088065, "phase": 355.294555, "speed": 15.0410686},
-            "P1":   {"amp": 0.053137, "phase": 6.331105,   "speed": 14.9589314},
-            "J1":   {"amp": 0.037095, "phase": 307.082303, "speed": 15.5854433},
-            "THE1": {"amp": 0.026353, "phase": 281.034990, "speed": 15.0000000},
-            "PHI1": {"amp": 0.026055, "phase": 2.762098,   "speed": 15.1232059},
-            "TAU1": {"amp": 0.018845, "phase": 161.850352, "speed": 14.9178647},
-            "NO1":  {"amp": 0.016987, "phase": 282.044074, "speed": 13.3986609},
-            "O1":   {"amp": 0.016805, "phase": 309.033965, "speed": 13.9430356},
-            "Q1":   {"amp": 0.012287, "phase": 203.083764, "speed": 13.3986609},
-            "RHO1": {"amp": 0.011356, "phase": 204.793155, "speed": 13.4715145},
-            "BET1": {"amp": 0.011203, "phase": 175.127444, "speed": 13.3986609},
-            "SO1":  {"amp": 0.008584, "phase": 354.527043, "speed": 15.0000000},
-            "ALP1": {"amp": 0.008164, "phase": 97.367448,  "speed": 14.4966939},
-            "2Q1":  {"amp": 0.006886, "phase": 140.192883, "speed": 12.8542862},
-            "UPS1": {"amp": 0.006013, "phase": 139.756642, "speed": 14.4966939},
-            "CHI1": {"amp": 0.005668, "phase": 275.397339, "speed": 14.5695476},
-            "SIG1": {"amp": 0.005046, "phase": 141.579869, "speed": 15.1229960},
-
-            # Long-period constituents
-            "SSA":  {"amp": 0.084393, "phase": 93.562157,  "speed": 0.0821373},
-            "MSM":  {"amp": 0.038237, "phase": 157.363260, "speed": 0.4715218},
-            "MF":   {"amp": 0.016137, "phase": 41.699967,  "speed": 1.0980331},
-            "MM":   {"amp": 0.013425, "phase": 130.960591, "speed": 0.5443747},
-
-            # Shallow water / overtides
-            "M4":   {"amp": 0.016735, "phase": 55.843908,  "speed": 57.9682084},
-            "MN4":  {"amp": 0.006952, "phase": 6.286815,   "speed": 57.4238337},
-            "MSN2": {"amp": 0.018764, "phase": 88.994114,  "speed": 58.9841042},
-            "MKS2": {"amp": 0.024208, "phase": 66.709432,  "speed": 44.0251729},
-            "2MS6": {"amp": 0.009793, "phase": 56.691227,  "speed": 88.9523126},
-            "SO3":  {"amp": 0.008572, "phase": 162.064044, "speed": 45.0000000},
-            "2MK5": {"amp": 0.005404, "phase": 225.736328, "speed": 87.0092771}
-        }
-
-    # ----------------------------------------------------------------------
-    # Julian day computation
-    # ----------------------------------------------------------------------
-
-    def julian_day(self, dt):
-
-        a = (14 - dt.month) // 12
-        y = dt.year + 4800 - a
-        m = dt.month + 12 * a - 3
-
-        JDN = (
-            dt.day
-            + ((153 * m + 2) // 5)
-            + 365 * y
-            + y // 4
-            - y // 100
-            + y // 400
-            - 32045
-        )
-
-        JD = (
-            JDN
-            + (dt.hour - 12) / 24
-            + dt.minute / 1440
-            + dt.second / 86400
-        )
-
-        return JD
-
-    # ----------------------------------------------------------------------
-    # Astronomical arguments
-    # ----------------------------------------------------------------------
-
-    def astronomical_arguments(self, dt):
-
-        JD = self.julian_day(dt)
-        T = (JD - 2451545.0) / 36525
-
-        s = (218.3164 + 481267.8813 * T) % 360
-        h = (280.4661 + 36000.7698 * T) % 360
-        p = (83.3535 + 4069.0137 * T) % 360
-        N = (125.0445 - 1934.1363 * T) % 360
-
-        return s, h, p, N
-
-    # ----------------------------------------------------------------------
-    # Simplified nodal corrections
-    # ----------------------------------------------------------------------
-
-    def nodal_corrections(self, dt):
-
-        _, _, _, N = self.astronomical_arguments(dt)
-
-        f = {}
-        u = {}
-
-        for constituent in self.constituents:
-            f[constituent] = 1.0
-            u[constituent] = 0.0
-
-        # Principal constituents
-        u["M2"] = -2 * N
-        u["N2"] = -3 * N
-        u["K1"] = -N
-        u["O1"] = -N
-
-        return f, u
-
-    # ----------------------------------------------------------------------
-    # Equilibrium arguments
-    # ----------------------------------------------------------------------
-
-    def equilibrium_argument(self, dt):
-
-        s, h, p, N = self.astronomical_arguments(dt)
-
-        V = {}
-
-        V["M2"] = (2 * s - 2 * h) % 360
-        V["S2"] = (2 * h) % 360
-        V["N2"] = (2 * s - 3 * h + p) % 360
-        V["K1"] = (h + 90) % 360
-        V["O1"] = (s - h) % 360
-
-        return V
-
-    # ----------------------------------------------------------------------
-    # Tide prediction
-    # ----------------------------------------------------------------------
+    def heights(self, times):
+        return predict(times, self.station)
 
     def tide_height(self, t):
-
-        hours = (t - self.epoch).total_seconds() / 3600
-
-        height = self.Z0
-
-        V = self.equilibrium_argument(t)
-        f, u = self.nodal_corrections(t)
-
-        for name, constituent in self.constituents.items():
-
-            Vu = V.get(name, 0.0) + u.get(name, 0.0)
-            f_i = f.get(name, 1.0)
-
-            angle = math.radians(
-                constituent["speed"] * hours
-                + Vu
-                - constituent["phase"]
-            )
-
-            height += f_i * constituent["amp"] * math.cos(angle)
-
-        return height
-
-    # ----------------------------------------------------------------------
-    # Time series generation
-    # ----------------------------------------------------------------------
+        return float(self.heights([t])[0])
 
     def generate_series(self, start, end, interval_minutes=30):
-
-        if interval_minutes <= 0:
-            raise ValueError("interval_minutes must be greater than zero")
-
+        if isinstance(interval_minutes, bool) or not isinstance(interval_minutes, Integral) or interval_minutes <= 0:
+            raise ValueError("interval_minutes must be a positive integer")
+        start, end = as_utc(start), as_utc(end)
         if end <= start:
-            raise ValueError("end must be after start")
+            raise ValueError("End must be after start")
+        times = pd.date_range(start=start, end=end, freq=pd.Timedelta(minutes=int(interval_minutes)))
+        return pd.DataFrame({"Time": times, "Height_m": self.heights(times)})
 
-        times = pd.date_range(
-            start=start,
-            end=end,
-            freq=f"{interval_minutes}min"
-        )
-
-        heights = [self.tide_height(t) for t in times]
-
-        return pd.DataFrame({
-            "Time": times,
-            "Height_m": heights
-        })
-
-
-# --------------------------------------------------------------------------
-# Example usage
-# --------------------------------------------------------------------------
 
 if __name__ == "__main__":
-
     engine = LagosTideEngine()
-
-    start = datetime(2026, 5, 1)
-    end = datetime(2026, 5, 2)
-
-    df = engine.generate_series(start, end, interval_minutes=30)
-
-    print(df.head())
+    print(engine.generate_series("1995-06-15T00:00Z", "1995-06-16T00:00Z").head())
